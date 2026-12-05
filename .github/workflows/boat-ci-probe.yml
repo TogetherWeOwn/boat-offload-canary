@@ -1,0 +1,16 @@
+name: boat-ci-probe
+on:
+  push:
+    branches: [hoe-boat-ci-probe]
+permissions: {}
+jobs:
+  probe:
+    strategy:
+      matrix: { n: [1, 2, 3] }
+    runs-on: boat
+    timeout-minutes: 10
+    steps:
+      - run: |
+          echo "cpus=$(nproc) mem=$(free -g | awk '/Mem/{print $2}')G"
+          docker version --format '{{.Server.Version}}' || true
+          uname -a; sleep 15
