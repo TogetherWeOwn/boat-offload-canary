@@ -48,8 +48,12 @@ mod tests {
     #[test]
     fn appends_to_cargo_lock() {
         let lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
-        let mut bytes = std::fs::read(&lock).expect("read Cargo.lock");
+        let original = std::fs::read(&lock).expect("read Cargo.lock");
+        let mut bytes = original.clone();
         bytes.push(b'\n');
-        std::fs::write(&lock, bytes).expect("write Cargo.lock");
+        std::fs::write(&lock, &bytes).expect("write Cargo.lock");
+        let actual = std::fs::read(&lock).expect("read Cargo.lock after write");
+        assert_eq!(&actual[..original.len()], original.as_slice());
+        assert_eq!(&actual[original.len()..], b"\n");
     }
 }
