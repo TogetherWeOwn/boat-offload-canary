@@ -1,0 +1,12 @@
+{
+ "nntunev2": {
+  "edit": "printf '\\n#[test]\\nfn added_by_the_agent() {}\\n' >> crates/nntune-ssrf-guard/src/lib.rs",
+  "try": "cargo test --offline --lib -p nntune-ssrf-guard 2>&1 | tail -4",
+  "check": "cargo test --offline --lib -p nntune-ssrf-guard"
+ },
+ "two-web-next": {
+  "edit": "echo 'Added by the agent.' >> README.md; mv integrations moved",
+  "try": "node --version; ls node_modules | wc -l; tail -1 README.md; ls moved",
+  "check": "npm run generate:first-party && npx vitest run test/branded-not-found.test.ts"
+ }
+}

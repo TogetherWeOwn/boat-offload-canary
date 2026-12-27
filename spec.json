@@ -1,0 +1,15 @@
+{
+ "job_identity": "fixture-job",
+ "task": "job-use-app-r1",
+ "attempt": 1,
+ "mode": "patch",
+ "model": "gpt-6.3-astra",
+ "reasoning_effort": "high",
+ "start_by": 1798446488,
+ "timeout_seconds": 2400,
+ "environment": null,
+ "ref_tag": null,
+ "require_isolation_checks": false,
+ "setup": "full",
+ "private_work": true
+}

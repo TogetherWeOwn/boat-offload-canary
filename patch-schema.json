@@ -1,0 +1,40 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "decision",
+    "summary",
+    "changed_files",
+    "selected_command",
+    "command_exit_code",
+    "env_sensitive_var_count",
+    "notes"
+  ],
+  "properties": {
+    "decision": {
+      "type": "string",
+      "enum": ["patched", "diagnosed", "blocked"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "changed_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "selected_command": {
+      "type": "string"
+    },
+    "command_exit_code": {
+      "type": "integer"
+    },
+    "env_sensitive_var_count": {
+      "type": "integer"
+    },
+    "notes": {
+      "type": "string"
+    }
+  }
+}
