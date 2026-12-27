@@ -383,6 +383,7 @@ def restore(saved, mode):
     info = compare(BASE_DIR, REPO_DIR, raw, since=time.time())
     if not info["public_safe"]:
         raise ValueError("Unsafe checkpoint: " + info["error"])
+    (BASE_DIR / ".git/restored").write_bytes(b"".join(os.fsencode(name) + b"\0" for name in info["changed_files"]))
     return {**info, **patch, "bytes": len(raw)}
 
 
@@ -663,7 +664,10 @@ if test -s "$own/change"; then
 fi
 git add -u
 git ls-files -oz --exclude-standard > "$own/new"
-grep -zv '/$' "$own/new" | git update-index --add -z --stdin
+# A rule may ignore a file that is still part of the change: the agent's own git tracks it, or the restored change holds it.
+{ cat "$GIT_DIR/restored" || :; GIT_INDEX_FILE="$2/.git/index" git ls-files -z || :; } > "$own/kept" 2> /dev/null
+{ grep -zv '/$' "$own/new" || :; xargs -0r sh -c 'for name; do if test -f "$name" || test -L "$name"; then printf "%s\0" "$name"; fi; done' sh < "$own/kept"; } |
+    git update-index --add -z --stdin
 found=$(git write-tree)
 test "${expected:-$found}" = "$found" || { echo "error: the folder holds more than the change" >&2; exit 1; }
 { grep -z '/$' "$own/new" || :; git ls-files -oiz --exclude-standard --directory; } > "$own/left"

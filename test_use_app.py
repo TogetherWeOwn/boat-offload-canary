@@ -619,8 +619,10 @@ class Project(Job):
 
     def as_on_github(self):
         """Give both folders the owners and modes that they have on GitHub's machine, and let the relay use them."""
-        git = ["git", "-C", str(self.work), "-c", "core.safecrlf=false", "-c", "user.name=Set-up", "-c", "user.email=setup@example.invalid"]
-        for args in (("init", "-q", "--template="), ("add", "-Af"), ("commit", "-qm", "source")):
+        subprocess.run(["git", "init", "-q", "--template=", str(self.work)], check=True)
+        # The agent's git knows the source and nothing that a test put into the folder since.
+        git = ["git", "--git-dir", str(self.work / ".git"), "--work-tree", str(self.base), "-c", "core.safecrlf=false", "-c", "user.name=Set-up", "-c", "user.email=setup@example.invalid"]
+        for args in (("add", "-Af"), ("commit", "-qm", "source")):
             subprocess.run([*git, *args], check=True)
         subprocess.run(["sudo", "-n", "chown", "-R", USER + ":" + USER, str(self.work)], check=True)
         subprocess.run(["sudo", "-n", "chgrp", "-R", USER, str(self.base)], check=True)
@@ -693,7 +695,12 @@ class Leftovers(Project):
                 ("a file in place of a folder", "rm -r docs; echo two > docs", "grep -qx two docs"),
                 ("a line of a Windows file", "sed -i s/two/2/ windows.txt", "grep -q 2.$ windows.txt"),
                 ("the line ends of a Windows file", "printf 'one\\ntwo\\n' > windows.txt", "grep -qx two windows.txt"),
-                ("a tracked file that git ignores", "echo two > web/kept.log", "grep -qx two web/kept.log")):
+                ("a tracked file that git ignores", "echo two > web/kept.log", "grep -qx two web/kept.log"),
+                ("a tracked file that moves to an ignored name", "git mv web/kept.log web/after.log", "test ! -e web/kept.log && grep -qx one web/after.log"),
+                ("a tracked file that moves to an ignored folder and changes", "mkdir web/.wrangler; git mv docs/a.md 'web/.wrangler/my a.md'; echo two >> 'web/.wrangler/my a.md'",
+                 "test ! -e docs/a.md && grep -qx two 'web/.wrangler/my a.md'"),
+                ("a tracked folder that moves to an ignored name", "git mv docs web/.wrangler", "test ! -e docs && grep -qx b web/.wrangler/b.md"),
+                ("an ignored file that the agent adds", "echo two > web/sample.log; echo x > web/noise.log; git add -f web/sample.log; rm web/noise.log", "grep -qx two web/sample.log")):
             with self.subTest(what):
                 layers_off()
                 gateway, result = self.patched(make, check=check)
@@ -839,10 +846,41 @@ class Leftovers(Project):
         text = ("--- /dev/null\n+++ b/web/half.txt\n@@ -0,0 +1 @@\n+first half\n"
                 "--- /dev/null\n+++ b/web/run.log\n@@ -0,0 +1 @@\n+noise\n")
         seed = dict(seq=3, phase="work", progress=dict(steps=1, ok=1, recent=["exit 0 true"]), answer=None, patch=carrier(text))
-        _, result = self.patched("cp web/half.txt web/rest.txt", seed=seed, names=["web/half.txt", "web/rest.txt"], check="cmp web/half.txt web/rest.txt")
+        _, result = self.patched("cp web/half.txt web/rest.txt; echo > web/more.log", seed=seed, names=["web/half.txt", "web/rest.txt"], check="cmp web/half.txt web/rest.txt")
         self.assertEqual(result["validation"]["job_outcome"], "pass", result["validation"])
         self.assertEqual((result["patch"]["changed_files"], result["patch"]["left_out"]),
-                         (["web/half.txt", "web/rest.txt"], ["web/run.log"]))
+                         (["web/half.txt", "web/rest.txt", "web/run.log"], ["web/more.log"]))
+
+    def test_an_ignored_file_of_the_change_survives_a_lost_machine(self):
+        """The next machine gets the change without the first agent's git, and its agent goes on from there."""
+        self.as_on_github()
+        first, _ = self.patched("git mv web/kept.log web/after.log; echo x > web/noise.log", check="test -s web/after.log", names=["web/kept.log", "web/after.log"])
+        for more, check in (("true", "grep -qx one web/after.log"), ("echo two >> web/after.log", "grep -qx two web/after.log"),
+                            ("rm web/after.log", "test ! -e web/after.log"), ("mv web/after.log web/last.md", "grep -qx one web/last.md")):
+            with self.subTest(more):
+                layers_off()
+                self.assertFalse((self.work / "web/after.log").exists())
+                seed = dict(next(save for save in first.saves[::-1] if save["phase"] == "verify"), phase="work", answer=None)
+                again, result = self.patched(more + "; echo x > web/noise.log", seed=seed, names=["web/kept.log"], check="test ! -e web/kept.log && " + check)
+                self.assertEqual((result["validation"]["job_outcome"], result["patch"]["left_out"]), ("pass", ["web/noise.log"]), result["trusted_verifiers"])
+                expected = self.fresh()
+                subprocess.run(["bash", "-ec", "git mv web/kept.log web/after.log; " + more], cwd=expected, check=True)
+                self.assertEqual(files_in(self.delivered(again.saves[-1])), files_in(expected))
+
+    def test_whatever_happens_to_the_agents_git_folder_the_change_arrives(self):
+        self.as_on_github()
+        for what, make, more in (("deleted", "rm -rf .git", []), ("started again", "rm -rf .git; git init -q; git add -A", []), ("unreadable", "chmod 000 .git/index", []),
+                                 ("no index", "echo x > .git/index", []), ("a folder where it tracks a file", "rm docs/a.md; mkdir docs/a.md; echo x > docs/a.md/in", ["docs/a.md", "docs/a.md/in"]),
+                                 ("a stash", "echo x > docs/a.md; git -c user.name=A -c user.email=a@example.invalid stash -q", []),
+                                 ("a commit", "echo two > web/sample.log; git add -f web/sample.log; git -c user.name=A -c user.email=a@example.invalid commit -qam x", ["web/sample.log"]),
+                                 ("only names", "echo two > web/sample.log; git add -fN web/sample.log", ["web/sample.log"]),
+                                 ("two halves", "git update-index --split-index; echo two > web/sample.log; git add -f web/sample.log", ["web/sample.log"]),
+                                 ("a repository inside", "git init -q web/more; echo x > web/more/it; git -C web/more add it; git -C web/more -c user.name=A -c user.email=a@example.invalid commit -qm x; git add web/more", [])):
+            with self.subTest(what):
+                layers_off()
+                _, result = self.patched("echo two > entry.txt", make, check="grep -qx two entry.txt")
+                self.assertEqual((result["validation"]["job_outcome"], result["patch"]["changed_files"], result["recovery"]["save_failed"]),
+                                 ("pass", sorted(["entry.txt", *more]), 0), result["validation"])
 
     def finished(self, text, names):
         final = ANSWER | dict(decision="patched", changed_files=names)
@@ -860,17 +898,17 @@ class Leftovers(Project):
     def test_an_undone_runner_takes_the_saves_of_this_one(self):
         """In both phases, also for what the older runner cannot write itself."""
         self.as_on_github()
-        gateway, _ = self.patched("touch web/__init__.py; chmod 755 tool.sh; echo two > entry.txt", check="true && test -x tool.sh")
+        gateway, _ = self.patched("touch web/__init__.py; chmod 755 tool.sh; git mv web/kept.log web/after.log; echo two > entry.txt", check="true && test -x tool.sh")
         old = relay_of(UNDO)
         old.USE_APP = r.USE_APP
         for phase in ("work", "verify"):
             with self.subTest(phase), patch.multiple(old, REPO_DIR=self.work, BASE_DIR=self.base), patch.dict(globals(), r=old):
                 layers_off()
                 subprocess.run(as_agent("git", "checkout", "-q", "."), cwd=self.work, check=True)
-                subprocess.run(as_agent("git", "clean", "-qfd"), cwd=self.work, check=True)
+                subprocess.run(as_agent("git", "clean", "-qfdx"), cwd=self.work, check=True)
                 seed = next(save for save in gateway.saves[::-1] if save["phase"] == "verify")
                 seed = seed if phase == "verify" else dict(seed, phase="work", answer=None)
-                again, result = self.patched("true", seed=seed, check="test -e web/__init__.py -a -x tool.sh && grep -qx two entry.txt")
+                again, result = self.patched("true", seed=seed, check="test -e web/__init__.py -a -x tool.sh -a -e web/after.log -a ! -e web/kept.log && grep -qx two entry.txt")
                 self.assertEqual(result["validation"]["job_outcome"], "pass", result["trusted_verifiers"])
                 if phase == "verify":
                     self.assertEqual(again.saves[-1]["patch"], seed["patch"])

@@ -5,8 +5,8 @@
   "check": "cargo test --offline --lib -p nntune-ssrf-guard"
  },
  "two-web-next": {
-  "edit": "echo 'Added by the agent.' >> README.md; mv integrations moved",
-  "try": "node --version; ls node_modules | wc -l; tail -1 README.md; ls moved",
-  "check": "npm run generate:first-party && npx vitest run test/branded-not-found.test.ts"
+  "edit": "echo 'Added by the agent.' >> README.md; mv ci/biome ci/moved",
+  "try": "node --version; ls node_modules | wc -l; tail -1 README.md; ls ci/moved",
+  "check": "npm run generate:first-party && ./node_modules/.bin/vitest run test/branded-not-found.test.ts"
  }
 }
