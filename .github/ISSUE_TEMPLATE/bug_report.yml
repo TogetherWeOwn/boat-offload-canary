@@ -1,0 +1,77 @@
+name: Bug report
+description: Something is broken or behaving unexpectedly
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If you suspect a vulnerability or need to report an accidental disclosure,
+        [contact the maintainers privately](https://github.com/TogetherWeOwn/boat-offload-canary/security/advisories/new).
+        Keep the details out of this form. Never repeat exposed material.
+
+        Remove personal data and internal references from paths, screenshots and logs.
+        Omit customer data, credentials and tokens, including redacted fragments.
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Pre-submission checklist
+      options:
+        - label: I searched existing open and closed issues and this is not a duplicate.
+          required: true
+        - label: I can reproduce on the latest `main`.
+          required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should have happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps a maintainer can follow.
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Release version, tag, or commit SHA where you saw this.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the operating system, runtime or browser where applicable.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output
+      description: Error messages or command output as a code block. Remove all personal information. Never include credentials or tokens.
+      render: shell
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Screenshots, related issues, or anything else that might help.
+  - type: checkboxes
+    id: pii_confirmed
+    attributes:
+      label: Privacy checklist
+      options:
+        - label: I removed personal data, customer data, credentials, tokens and sensitive material, including redacted fragments.
+          required: true
