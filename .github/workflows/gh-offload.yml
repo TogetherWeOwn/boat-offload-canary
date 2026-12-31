@@ -35,11 +35,12 @@ jobs:
           import re
           import secrets
           import shutil
+          import signal
           import stat
           import subprocess
           import tempfile
           import time
-          from contextlib import ExitStack, contextmanager
+          from contextlib import ExitStack, contextmanager, suppress
           from zipfile import ZipFile
 
           DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW
@@ -168,14 +169,27 @@ jobs:
               print(f"::stop-commands::{token}", flush=True)
               try:
                   try:
-                      child = subprocess.Popen(argv, cwd=cwd, env=task_env,
+                      child = subprocess.Popen(argv, cwd=cwd, env=task_env, start_new_session=True,
                                                stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT)
                   except OSError:
                       print("Task failed to start", flush=True)
                       return {"state": "start_failed"}, 78
 
-                  print("Task started", flush=True)
-                  code = child.wait()
+                  def terminate(number, frame):
+                      raise SystemExit(128 + number)
+
+                  previous = {}
+                  try:
+                      for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                          previous[sig] = signal.signal(sig, terminate)
+                      print("Task started", flush=True)
+                      code = child.wait()
+                  finally:
+                      with suppress(ProcessLookupError):
+                          os.killpg(child.pid, signal.SIGKILL)
+                      child.wait()
+                      for sig, handler in previous.items():
+                          signal.signal(sig, handler)
               finally:
                   print(f"\n::{token}::", flush=True)
 
@@ -185,15 +199,19 @@ jobs:
               print(f"Task exited: {code}", flush=True)
               return {"state": "exited", "exit_code": code}, code
 
+          def stage_directory(kind, identity):
+              directory = os.path.join(os.environ["RUNNER_TEMP"],
+                                       f"gh-offload-{kind}-{identity['run_id']}-{identity['attempt']}")
+              os.mkdir(directory, 0o700)
+              return directory
+
           def publish_receipt(identity, outcome):
               data = (json.dumps(dict(identity, outcome=outcome), separators=(",", ":")) + "\n").encode("utf-8")
               require(len(data) <= 16384, "result receipt too large")
-              directory = tempfile.mkdtemp(prefix="gh-offload-result-", dir=os.environ["RUNNER_TEMP"])
+              directory = stage_directory("result", identity)
               path = os.path.join(directory, "result.json")
               with open(path, "xb") as result_file:
                   result_file.write(data)
-              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output_file:
-                  output_file.write(f"receipt_path={path}\n")
 
           def file_stamp(info):
               return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
@@ -244,7 +262,7 @@ jobs:
               # Artifact paths are interpreted as patterns by the upload action.
               require(re.fullmatch(r"/[A-Za-z0-9_./-]+", runner_temp)
                       and os.path.commonpath((cwd, runner_temp)) != cwd, "invalid staging location")
-              directory = tempfile.mkdtemp(prefix="gh-offload-outputs-", dir=runner_temp)
+              directory = stage_directory("outputs", identity)
               archive_path = os.path.join(
                   directory, f"gh-offload-outputs-v1-{identity['run_id']}-{identity['attempt']}.zip")
               try:
@@ -264,8 +282,6 @@ jobs:
                           require(stamp == current, "output path changed during collection")
                   pinned, current = os.fstat(root), os.stat(cwd, follow_symlinks=False)
                   require(os.path.samestat(pinned, current), "checkout directory changed")
-                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as step_output:
-                      step_output.write(f"public_output_archive={archive_path}\n")
               except (OSError, Refusal):
                   shutil.rmtree(directory, ignore_errors=True)
                   raise
@@ -295,40 +311,58 @@ jobs:
                   print("Task skipped: checkout or deadline failed", flush=True)
                   return 78
 
+              # Uploads use fixed paths. Publish completion flags on the original
+              # empty step output file after the process group has exited.
+              output = os.environ["GITHUB_OUTPUT"]
+              fd = os.open(output, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+              opened.callback(os.close, fd)
+              info = os.fstat(fd)
+              require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0,
+                      "invalid report destination")
               outcome, code = run_child(request["argv"], cwd, task_env)
+              current = os.stat(output, follow_symlinks=False)
+              if file_stamp(current) != file_stamp(info) or current.st_nlink != 1:
+                  os.ftruncate(fd, 0)
+                  print("Report destination changed", flush=True)
+                  return 1
+              flags = []
               try:
                   publish_receipt(identity, outcome)
+                  flags.append("receipt_ready=true")
               except (KeyError, OSError, Refusal):
                   print("Result receipt could not be written", flush=True)
                   code = code or 1
               if "public_outputs" in request:
                   try:
                       publish_outputs(root, cwd, request, identity)
+                      flags.append("outputs_ready=true")
                   except (KeyError, OSError, Refusal) as exc:
                       reason = str(exc) if isinstance(exc, Refusal) else "a file could not be opened or staged"
                       print(f"Public output collection failed: {reason}", flush=True)
-                      with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output_file:
-                          output_file.write("public_output_failed=true\n")
+                      flags.append("public_output_failed=true")
+              with os.fdopen(os.dup(fd), "w", encoding="ascii") as report:
+                  for flag in flags:
+                      print(flag, file=report)
               return code
 
           with ExitStack() as opened:
               raise SystemExit(main(opened))
           PY
       - name: Upload the public result receipt
-        if: ${{ !cancelled() && steps.public_check.outputs.receipt_path != '' }}
+        if: ${{ !cancelled() && steps.public_check.outputs.receipt_ready == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gh-offload-result-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ steps.public_check.outputs.receipt_path }}
+          path: ${{ runner.temp }}/gh-offload-result-${{ github.run_id }}-${{ github.run_attempt }}/result.json
           archive: true
           overwrite: false
           if-no-files-found: error
           retention-days: 1
       - name: Upload the selected public outputs
-        if: ${{ !cancelled() && steps.public_check.outputs.public_output_archive != '' }}
+        if: ${{ !cancelled() && steps.public_check.outputs.outputs_ready == 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ steps.public_check.outputs.public_output_archive }}
+          path: ${{ runner.temp }}/gh-offload-outputs-${{ github.run_id }}-${{ github.run_attempt }}/gh-offload-outputs-v1-${{ github.run_id }}-${{ github.run_attempt }}.zip
           archive: false
           overwrite: false
           if-no-files-found: error
