@@ -199,10 +199,10 @@ jobs:
                   finally:
                       waiting = False
                       if cancelled:
-                          # Let a snapshot bootstrap stop its active setup or check group.
+                          # Allow five seconds for Docker removal plus launcher overhead.
                           with suppress(ProcessLookupError, subprocess.TimeoutExpired):
                               os.killpg(child.pid, signal.SIGTERM)
-                              child.wait(timeout=2)
+                              child.wait(timeout=6)
                       with suppress(ProcessLookupError):
                           os.killpg(child.pid, signal.SIGKILL)
                       child.wait()
