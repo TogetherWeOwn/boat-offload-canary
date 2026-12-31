@@ -184,6 +184,12 @@ jobs:
                           previous[sig] = signal.signal(sig, terminate)
                       print("Task started", flush=True)
                       code = child.wait()
+                  except SystemExit:
+                      # Let a snapshot bootstrap stop its active setup or check group.
+                      with suppress(ProcessLookupError, subprocess.TimeoutExpired):
+                          os.killpg(child.pid, signal.SIGTERM)
+                          child.wait(timeout=2)
+                      raise
                   finally:
                       with suppress(ProcessLookupError):
                           os.killpg(child.pid, signal.SIGKILL)
