@@ -166,8 +166,23 @@ jobs:
 
           def run_child(argv, cwd, task_env):
               token = secrets.token_hex(32)
-              print(f"::stop-commands::{token}", flush=True)
+              cancelled = 0
+              waiting = False
+
+              def terminate(number, frame):
+                  nonlocal cancelled
+                  cancelled = 128 + number
+                  # Popen must return the group ID before we can stop the group.
+                  if waiting:
+                      raise SystemExit(cancelled)
+
+              previous = {}
               try:
+                  for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                      previous[sig] = signal.signal(sig, terminate)
+                  print(f"::stop-commands::{token}", flush=True)
+                  if cancelled:
+                      raise SystemExit(cancelled)
                   try:
                       child = subprocess.Popen(argv, cwd=cwd, env=task_env, start_new_session=True,
                                                stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT)
@@ -175,23 +190,28 @@ jobs:
                       print("Task failed to start", flush=True)
                       return {"state": "start_failed"}, 78
 
-                  def terminate(number, frame):
-                      raise SystemExit(128 + number)
-
-                  previous = {}
                   try:
-                      for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                          previous[sig] = signal.signal(sig, terminate)
+                      waiting = True
+                      if cancelled:
+                          raise SystemExit(cancelled)
                       print("Task started", flush=True)
                       code = child.wait()
                   finally:
+                      waiting = False
+                      if cancelled:
+                          # Let a snapshot bootstrap stop its active setup or check group.
+                          with suppress(ProcessLookupError, subprocess.TimeoutExpired):
+                              os.killpg(child.pid, signal.SIGTERM)
+                              child.wait(timeout=2)
                       with suppress(ProcessLookupError):
                           os.killpg(child.pid, signal.SIGKILL)
                       child.wait()
-                      for sig, handler in previous.items():
-                          signal.signal(sig, handler)
               finally:
                   print(f"\n::{token}::", flush=True)
+                  for sig, handler in previous.items():
+                      signal.signal(sig, handler)
+                  if cancelled:
+                      raise SystemExit(cancelled)
 
               if code < 0:
                   print("Task terminated by signal", flush=True)
