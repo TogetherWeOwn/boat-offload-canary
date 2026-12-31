@@ -1,0 +1,339 @@
+name: gh-offload public check
+run-name: gh-offload ${{ inputs.marker }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      marker:
+        description: Public request ID
+        required: true
+        type: string
+      request:
+        description: Version 1 public request JSON
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  public-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Validate and run the public check
+        id: public_check
+        shell: bash
+        env:
+          GH_OFFLOAD_POLICY: >-
+            {"repository":"TogetherWeOwn/boat-offload-canary","repository_id":1434119518,"actor_id":1856877,"default_branch":"main","workflow_ref":"TogetherWeOwn/boat-offload-canary/.github/workflows/gh-offload.yml@refs/heads/main","source_sha":null}
+        run: |
+          python3 -I - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import secrets
+          import shutil
+          import stat
+          import subprocess
+          import tempfile
+          import time
+          from contextlib import ExitStack, contextmanager
+          from zipfile import ZipFile
+
+          DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW
+          MAX_OUTPUT_FILES = 8
+          MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+
+          class Refusal(Exception):
+              pass
+
+          def require(condition, reason):
+              if not condition:
+                  raise Refusal(reason)
+
+          def unique_fields(pairs):
+              result = {}
+              for key, value in pairs:
+                  require(key not in result, "duplicate JSON field")
+                  result[key] = value
+              return result
+
+          def read_request():
+              env = os.environ
+              policy = json.loads(env["GH_OFFLOAD_POLICY"])
+              require(bool(policy), "missing project policy")
+              require(env["GITHUB_SERVER_URL"] == "https://github.com"
+                      and env["RUNNER_ENVIRONMENT"] == "github-hosted"
+                      and env["GITHUB_EVENT_NAME"] == "workflow_dispatch", "unexpected run context")
+              require(env["GITHUB_RUN_ATTEMPT"] == "1", "reruns are refused")
+              with open(env["GITHUB_EVENT_PATH"], "rb") as event_file:
+                  payload = event_file.read(131073)
+              require(len(payload) <= 131072, "event too large")
+              event = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_fields)
+              repo = event["repository"]
+              require(repo["private"] is False
+                      and repo.get("visibility", "public") == "public", "repository must be public")
+              require(repo["id"] == policy["repository_id"]
+                      and env["GITHUB_REPOSITORY_ID"] == str(policy["repository_id"])
+                      and env["GITHUB_REPOSITORY"] == policy["repository"], "unexpected repository")
+              require(env["GITHUB_ACTOR_ID"] == str(policy["actor_id"]), "actor is not approved")
+              require(repo["default_branch"] == policy["default_branch"]
+                      and env["GITHUB_REF"] == "refs/heads/" + policy["default_branch"]
+                      and env["GITHUB_WORKFLOW_REF"] == policy["workflow_ref"], "unexpected workflow ref")
+
+              inputs = event["inputs"]
+              require(set(inputs) == {"marker", "request"}, "unexpected dispatch inputs")
+              body = inputs["request"]
+              require(isinstance(body, str) and len(body.encode("utf-8")) <= 8192, "invalid request size")
+              request = json.loads(body, object_pairs_hook=unique_fields)
+              fields = {
+                  "version", "publication", "repository_id", "actor_id", "workflow_ref",
+                  "workflow_sha", "source_sha", "marker", "issued_at", "expires_at", "argv",
+              }
+              require(isinstance(request, dict)
+                      and request.keys() in (fields, fields | {"public_outputs"}),
+                      "unexpected request fields")
+              require(type(request["version"]) is int and request["version"] == 1
+                      and request["publication"] == "public", "expected a version 1 public request")
+              marker = request["marker"]
+              require(isinstance(marker, str) and re.fullmatch(r"[a-f0-9]{32}", marker)
+                      and marker == inputs["marker"], "invalid request marker")
+              require(request["repository_id"] == str(policy["repository_id"])
+                      and request["actor_id"] == str(policy["actor_id"])
+                      and request["workflow_ref"] == policy["workflow_ref"], "unexpected request identity")
+              workflow_sha = request["workflow_sha"]
+              require(isinstance(workflow_sha, str) and re.fullmatch(r"[a-f0-9]{40}", workflow_sha)
+                      and env["GITHUB_WORKFLOW_SHA"] == env["GITHUB_SHA"] == workflow_sha,
+                      "unexpected workflow revision")
+              require(request["source_sha"] == (policy["source_sha"] or workflow_sha),
+                      "source revision is not approved")
+              check_deadline(request)
+
+              argv = request["argv"]
+              require(isinstance(argv, list) and 1 <= len(argv) <= 64
+                      and all(isinstance(arg, str) and "\0" not in arg
+                              and len(arg.encode("utf-8")) <= 4096 for arg in argv)
+                      and argv[0] and not argv[0].startswith("-"), "invalid argv")
+              if "public_outputs" in request:
+                  paths = request["public_outputs"]
+                  require(isinstance(paths, list) and 1 <= len(paths) <= MAX_OUTPUT_FILES
+                          and all(isinstance(path, str) and len(path) <= 240
+                                  and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*", path)
+                                  for path in paths)
+                          and paths == sorted(set(paths)), "invalid public output paths")
+              return policy, request
+
+          def check_deadline(request):
+              issued, expires = request["issued_at"], request["expires_at"]
+              require(type(issued) is int and type(expires) is int
+                      and issued <= int(time.time()) < expires <= issued + 900
+                      and issued >= 0, "invalid or expired deadline")
+
+          def checkout(policy, source_sha, cwd, task_env):
+              git_env = dict(task_env, HOME=cwd, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                             GIT_TERMINAL_PROMPT="0")
+              git = ["git", "-c", "http.followRedirects=false", "-c", "core.hooksPath=" + os.devnull]
+              url = "https://github.com/" + policy["repository"] + ".git"
+              for args in [
+                  ["init", "--quiet", "--template="],
+                  ["fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", url, source_sha],
+                  ["checkout", "--quiet", "--detach", "FETCH_HEAD"],
+              ]:
+                  subprocess.run(git + args, cwd=cwd, env=git_env, stdin=subprocess.DEVNULL, check=True)
+              head = subprocess.check_output(git + ["rev-parse", "--verify", "HEAD"], cwd=cwd, env=git_env)
+              require(head == source_sha.encode("ascii") + b"\n", "checkout revision mismatch")
+
+          def receipt_identity(request):
+              run_id = os.environ["GITHUB_RUN_ID"]
+              require(re.fullmatch(r"[1-9][0-9]{0,19}", run_id)
+                      and int(run_id) <= 2**64 - 1, "invalid run ID")
+              job = os.environ["GITHUB_JOB"]
+              require(job == "public-check", "unexpected job key")
+              return {
+                  "schema_version": 1,
+                  "request_id": "req_" + request["marker"],
+                  "repository_id": request["repository_id"],
+                  "actor_id": request["actor_id"],
+                  "run_id": run_id,
+                  "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                  "job": job,
+                  "workflow_sha": request["workflow_sha"],
+                  "source_sha": request["source_sha"],
+              }
+
+          def run_child(argv, cwd, task_env):
+              token = secrets.token_hex(32)
+              print(f"::stop-commands::{token}", flush=True)
+              try:
+                  try:
+                      child = subprocess.Popen(argv, cwd=cwd, env=task_env,
+                                               stdin=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+                  except OSError:
+                      print("Task failed to start", flush=True)
+                      return {"state": "start_failed"}, 78
+
+                  print("Task started", flush=True)
+                  code = child.wait()
+              finally:
+                  print(f"\n::{token}::", flush=True)
+
+              if code < 0:
+                  print("Task terminated by signal", flush=True)
+                  return {"state": "signaled"}, 128 - code
+              print(f"Task exited: {code}", flush=True)
+              return {"state": "exited", "exit_code": code}, code
+
+          def publish_receipt(identity, outcome):
+              data = (json.dumps(dict(identity, outcome=outcome), separators=(",", ":")) + "\n").encode("utf-8")
+              require(len(data) <= 16384, "result receipt too large")
+              directory = tempfile.mkdtemp(prefix="gh-offload-result-", dir=os.environ["RUNNER_TEMP"])
+              path = os.path.join(directory, "result.json")
+              with open(path, "xb") as result_file:
+                  result_file.write(data)
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output_file:
+                  output_file.write(f"receipt_path={path}\n")
+
+          def file_stamp(info):
+              return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+          def mount_id(fd):
+              with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+                  for line in info:
+                      if line.startswith("mnt_id:"):
+                          return line
+              raise Refusal("could not identify output filesystem")
+
+          @contextmanager
+          def output_file(root, path):
+              with ExitStack() as opened:
+                  mount = mount_id(root)
+                  directory = root
+                  *parents, leaf = path.split("/")
+                  for part in parents:
+                      directory = os.open(part, DIRECTORY, dir_fd=directory)
+                      opened.callback(os.close, directory)
+                      require(mount_id(directory) == mount, "output crossed a mount")
+                  fd = os.open(leaf, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
+                  opened.callback(os.close, fd)
+                  info = os.fstat(fd)
+                  require(mount_id(fd) == mount and stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                          "output must be a regular file without links")
+                  yield fd, file_stamp(info)
+
+          def stage_output(root, path, archive, entry, remaining):
+              with output_file(root, path) as (fd, stamp):
+                  expected_size = stamp[2]
+                  require(0 <= expected_size <= remaining, "public outputs exceed size limit")
+                  digest = hashlib.sha256()
+                  size = 0
+                  # Reopen the checked inode for reading. The checkout path can be replaced.
+                  with open(f"/proc/self/fd/{fd}", "rb") as source, archive.open(entry, "w") as staged:
+                      while block := source.read(min(1024 * 1024, expected_size - size + 1)):
+                          size += len(block)
+                          require(size <= expected_size, "output size changed")
+                          digest.update(block)
+                          staged.write(block)
+                      require(size == expected_size and file_stamp(os.fstat(fd)) == stamp,
+                              "output changed during collection")
+              return stamp, size, digest.hexdigest()
+
+          def publish_outputs(root, cwd, request, identity):
+              runner_temp = os.path.realpath(os.environ["RUNNER_TEMP"])
+              # Artifact paths are interpreted as patterns by the upload action.
+              require(re.fullmatch(r"/[A-Za-z0-9_./-]+", runner_temp)
+                      and os.path.commonpath((cwd, runner_temp)) != cwd, "invalid staging location")
+              directory = tempfile.mkdtemp(prefix="gh-offload-outputs-", dir=runner_temp)
+              archive_path = os.path.join(
+                  directory, f"gh-offload-outputs-v1-{identity['run_id']}-{identity['attempt']}.zip")
+              try:
+                  files, stamps = [], []
+                  remaining = MAX_OUTPUT_BYTES
+                  with ZipFile(archive_path, "x") as archive:
+                      for index, path in enumerate(request["public_outputs"], 1):
+                          entry = f"file-{index:02}"
+                          stamp, size, digest = stage_output(root, path, archive, entry, remaining)
+                          files.append({"path": path, "entry": entry, "size_bytes": size, "sha256": digest})
+                          stamps.append(stamp)
+                          remaining -= size
+                      manifest = dict(identity, workflow_ref=request["workflow_ref"], files=files)
+                      archive.writestr("manifest.json", json.dumps(manifest, separators=(",", ":")) + "\n")
+                  for file, stamp in zip(files, stamps):
+                      with output_file(root, file["path"]) as (_, current):
+                          require(stamp == current, "output path changed during collection")
+                  pinned, current = os.fstat(root), os.stat(cwd, follow_symlinks=False)
+                  require(os.path.samestat(pinned, current), "checkout directory changed")
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as step_output:
+                      step_output.write(f"public_output_archive={archive_path}\n")
+              except (OSError, Refusal):
+                  shutil.rmtree(directory, ignore_errors=True)
+                  raise
+
+          def main(opened):
+              try:
+                  policy, request = read_request()
+                  identity = receipt_identity(request)
+              except Refusal as exc:
+                  print(f"Task skipped: {exc}", flush=True)
+                  return 78
+              except (KeyError, TypeError, ValueError, RecursionError, OSError):
+                  print("Task skipped: malformed request or run context", flush=True)
+                  return 78
+
+              try:
+                  task_env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG") if key in os.environ}
+                  task_env["CI"] = "true"
+                  workspace = os.path.realpath(os.environ["GITHUB_WORKSPACE"])
+                  cwd = tempfile.mkdtemp(prefix="gh-offload-", dir=workspace)
+                  if "public_outputs" in request:
+                      root = os.open(cwd, DIRECTORY)
+                      opened.callback(os.close, root)
+                  checkout(policy, request["source_sha"], cwd, task_env)
+                  check_deadline(request)
+              except (KeyError, OSError, subprocess.SubprocessError, Refusal):
+                  print("Task skipped: checkout or deadline failed", flush=True)
+                  return 78
+
+              outcome, code = run_child(request["argv"], cwd, task_env)
+              try:
+                  publish_receipt(identity, outcome)
+              except (KeyError, OSError, Refusal):
+                  print("Result receipt could not be written", flush=True)
+                  code = code or 1
+              if "public_outputs" in request:
+                  try:
+                      publish_outputs(root, cwd, request, identity)
+                  except (KeyError, OSError, Refusal) as exc:
+                      reason = str(exc) if isinstance(exc, Refusal) else "a file could not be opened or staged"
+                      print(f"Public output collection failed: {reason}", flush=True)
+                      with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output_file:
+                          output_file.write("public_output_failed=true\n")
+              return code
+
+          with ExitStack() as opened:
+              raise SystemExit(main(opened))
+          PY
+      - name: Upload the public result receipt
+        if: ${{ !cancelled() && steps.public_check.outputs.receipt_path != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gh-offload-result-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.public_check.outputs.receipt_path }}
+          archive: true
+          overwrite: false
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload the selected public outputs
+        if: ${{ !cancelled() && steps.public_check.outputs.public_output_archive != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ steps.public_check.outputs.public_output_archive }}
+          archive: false
+          overwrite: false
+          if-no-files-found: error
+          retention-days: 1
+      - name: Report public output collection failure
+        if: ${{ !cancelled() && steps.public_check.outputs.public_output_failed == 'true' }}
+        shell: bash
+        run: exit 1
